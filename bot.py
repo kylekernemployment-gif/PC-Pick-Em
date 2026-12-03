@@ -610,8 +610,22 @@ async def winrate_reset() -> None:
 TICKET_CATEGORY_NAME = os.getenv("TICKET_CATEGORY_NAME", "🏆 Winner Tickets")
 TICKET_HOST = os.getenv("TICKET_HOST", "key254_")  # who runs the tickets: username, display name or user ID
 PLACES = {1: "1st", 2: "2nd", 3: "3rd"}
-TICKET_ACCESS = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
-                                            attach_files=True, embed_links=True)
+TICKET_PERMS = dict(view_channel=True, send_messages=True, read_message_history=True, attach_files=True,
+                    embed_links=True)
+
+
+def grantable(guild: discord.Guild, **perms: bool) -> discord.PermissionOverwrite:
+    """Discord refuses a new channel whose overwrites allow anything the bot doesn't have itself,
+    so only grant what the bot's role actually has."""
+    mine = guild.me.guild_permissions
+    return discord.PermissionOverwrite(**{k: v for k, v in perms.items() if mine.administrator or getattr(mine, k)})
+
+
+def discord_error(e: Exception) -> str:
+    if isinstance(e, discord.Forbidden):
+        return ("I'm missing a permission. Turn on **Manage Channels** for the PC Bot role "
+                f"(Discord said: {e.text or e})")
+    return f"{type(e).__name__}: {e}"
 
 
 class CloseTicketView(discord.ui.View):
@@ -637,19 +651,30 @@ class CloseTicketView(discord.ui.View):
 
 
 async def ticket_host(guild: discord.Guild) -> discord.Member | None:
-    """The person every winner ticket is opened with (TICKET_HOST), falling back to the server owner."""
-    if TICKET_HOST.isdigit():
-        member = guild.get_member(int(TICKET_HOST))
+    """The person every winner ticket is opened with (TICKET_HOST), falling back to the server owner.
+    Works without the members intent (guild.chunk() needs it and raised before)."""
+    wanted = TICKET_HOST.strip().lstrip("@")
+    ids = [await bot.db.get_setting("ticket_host_id"), wanted if wanted.isdigit() else None]
+    for uid in filter(None, ids):
+        member = await find_in_guild(guild, int(uid))
+        if member:
+            return member
+    if not wanted.isdigit():
+        member, _ = find_member(guild, wanted)
         if member is None:
             try:
-                member = await guild.fetch_member(int(TICKET_HOST))
-            except discord.HTTPException:
-                member = None
-        return member or guild.owner
-    if not guild.chunked:
-        await guild.chunk()
-    member, _ = find_member(guild, TICKET_HOST)
-    return member or guild.owner
+                found = await guild.query_members(query=wanted, limit=10)
+            except Exception as e:
+                log.warning("Couldn't look up ticket host %r: %r", wanted, e)
+                found = []
+            same = [m for m in found if wanted.lower() in {m.name.lower(), (m.display_name or "").lower(),
+                                                            (m.global_name or "").lower()}]
+            member = same[0] if len(same) == 1 else None
+        if member:
+            await bot.db.set_setting("ticket_host_id", str(member.id))
+            return member
+    log.warning("Ticket host %r not found; using the server owner", TICKET_HOST)
+    return guild.owner or await find_in_guild(guild, guild.owner_id)
 
 
 async def ticket_category(guild: discord.Guild) -> discord.CategoryChannel:
@@ -658,7 +683,7 @@ async def ticket_category(guild: discord.Guild) -> discord.CategoryChannel:
         return category
     return await guild.create_category(TICKET_CATEGORY_NAME, reason="Winner tickets", overwrites={
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        guild.me: discord.PermissionOverwrite(view_channel=True, manage_channels=True, send_messages=True),
+        guild.me: grantable(guild, view_channel=True, manage_channels=True, send_messages=True),
     })
 
 
@@ -676,12 +701,11 @@ async def open_ticket(guild: discord.Guild, member: discord.Member, place: int, 
         return None
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
-                                              manage_channels=True, embed_links=True, attach_files=True),
-        member: TICKET_ACCESS,
+        guild.me: grantable(guild, manage_channels=True, **TICKET_PERMS),
+        member: grantable(guild, **TICKET_PERMS),
     }
     if host:
-        overwrites[host] = TICKET_ACCESS
+        overwrites[host] = grantable(guild, **TICKET_PERMS)
     channel = await guild.create_text_channel(
         name, category=category, overwrites=overwrites,
         topic=f"{ordinal(place)} place, {which_week} PC Points Leaderboard ({points:,} PC Points)",
@@ -707,20 +731,27 @@ async def find_in_guild(guild: discord.Guild, user_id: int) -> discord.Member | 
 
 
 async def open_winner_tickets(rows: list[tuple[int, int]], which_week: str = "last week's") -> list[str]:
-    """Open one private ticket each for 1st, 2nd and 3rd, shared with the host. Returns what was opened."""
+    """Open one private ticket each for 1st, 2nd and 3rd, shared with the host.
+    Returns a line per place saying what happened."""
     guild = bot.get_guild(GUILD_ID)
     if guild is None or not rows:
         return []
-    opened = []
+    results = []
     for place, (user_id, points) in enumerate(rows[:3], 1):
         member = await find_in_guild(guild, user_id)
         if member is None:
-            log.warning("Winner ticket skipped: %s (%s place) is no longer in the server", user_id, ordinal(place))
+            results.append(f"{ordinal(place)}: <@{user_id}> left the server (use `/openticket 4`)")
             continue
-        if await open_ticket(guild, member, place, points, which_week):
-            opened.append(f"{ordinal(place)}: {member} ({points:,})")
-    log.info("Opened winner tickets: %s", "; ".join(opened) or "none")
-    return opened
+        try:
+            channel = await open_ticket(guild, member, place, points, which_week)
+        except Exception as e:
+            log.exception("Couldn't open the %s place ticket for %s", ordinal(place), member)
+            results.append(f"{ordinal(place)}: ❌ {member.mention}: {discord_error(e)}")
+            continue
+        results.append(f"{ordinal(place)}: " + (f"✅ {channel.mention} ({member.mention})" if channel
+                                                 else f"{member.mention} already has a ticket"))
+    log.info("Winner tickets: %s", "; ".join(results))
+    return results
 
 
 async def weekly_reset() -> None:
@@ -747,9 +778,15 @@ async def weekly_reset() -> None:
     standings = await bot.db.leaderboard(50)  # saved so /openticket can reach 4th, 5th, ... later
     await bot.db.set_setting("last_week_standings", json.dumps(standings))
     try:  # the week's top 3 get a ticket with the host before the points are wiped
-        await open_winner_tickets(standings)
+        results = await open_winner_tickets(standings)
+        if any("❌" in r for r in results):  # don't fail silently: tell the host
+            guild = bot.get_guild(GUILD_ID)
+            host = guild and await ticket_host(guild)
+            if host:
+                await host.send("⚠️ Some winner tickets didn't open:\n" + "\n".join(results) +
+                                "\n\nFix it, then run `/openticket 1`, `/openticket 2` and `/openticket 3`.")
     except Exception:
-        log.exception("Couldn't open winner tickets (does the bot have Manage Channels?)")
+        log.exception("Couldn't open winner tickets")
     await bot.db.reset_weekly_points()
     await refresh_board_soon()
     log.info("Weekly reset done (%s)", this_week)
@@ -940,12 +977,12 @@ async def winnertickets(interaction: discord.Interaction) -> None:
         await interaction.followup.send("Nobody has weekly PC Points yet, so there's no top 3.", ephemeral=True)
         return
     try:
-        opened = await open_winner_tickets(rows, which_week="this week's")
-    except discord.Forbidden:
-        await interaction.followup.send("⛔ I need the **Manage Channels** permission to open tickets.", ephemeral=True)
-        return
-    await interaction.followup.send("🏆 Opened: " + (", ".join(opened) if opened else "none (winners not found)"),
-                                    ephemeral=True)
+        results = await open_winner_tickets(rows, which_week="this week's")
+    except Exception as e:
+        log.exception("/winnertickets failed")
+        results = [f"❌ {discord_error(e)}"]
+    await interaction.followup.send("🏆 Winner tickets:\n" + "\n".join(results), ephemeral=True,
+                                    allowed_mentions=NO_PINGS)
 
 
 @bot.tree.command(name="openticket", description="Open a winner ticket for any place on last week's leaderboard",
@@ -969,8 +1006,9 @@ async def openticket(interaction: discord.Interaction, place: app_commands.Range
         return
     try:
         channel = await open_ticket(interaction.guild, member, place, points)
-    except discord.Forbidden:
-        await interaction.followup.send("⛔ I need the **Manage Channels** permission to open tickets.", ephemeral=True)
+    except Exception as e:
+        log.exception("/openticket %s failed", place)
+        await interaction.followup.send(f"❌ Couldn't open the ticket. {discord_error(e)}", ephemeral=True)
         return
     if channel is None:
         await interaction.followup.send(f"{member.mention} already has an open {ordinal(place)}-place ticket.",
