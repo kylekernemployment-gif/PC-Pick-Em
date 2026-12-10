@@ -134,13 +134,29 @@ class YouTubeLive(commands.Cog):
             log.warning("[YouTube] API error: %r", e)
             return None
 
+    async def channel(self, channel_id: int):
+        return self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+
+    async def already_posted(self, channel_id: int, video_id: str) -> bool:
+        """True if this video was already announced in the channel (by us or anyone), so a retry after
+        a timed-out send, a restart or a second copy of the bot never posts it twice."""
+        try:
+            channel = await self.channel(channel_id)
+            async for msg in channel.history(limit=25):
+                text = " ".join([msg.content or ""] + [e.url or "" for e in msg.embeds])
+                if video_id in text:
+                    return True
+        except discord.HTTPException as e:
+            log.info("[YouTube] Couldn't read channel history to check for repeats: %r", e)
+        return False
+
     async def notify(self, result: dict) -> bool:
         embed = discord.Embed(title=result["title"], url=result["url"],
                               description="🔴 We're live on YouTube! Come watch!", color=0xFF0000)
         embed.set_image(url=result["thumbnail"])
         embed.set_footer(text="Click the title to watch!")
         try:
-            channel = self.bot.get_channel(self.notify_channel_id) or await self.bot.fetch_channel(self.notify_channel_id)
+            channel = await self.channel(self.notify_channel_id)
             await channel.send(content="@everyone", embed=embed,
                                allowed_mentions=discord.AllowedMentions(everyone=True))
             return True
@@ -152,7 +168,7 @@ class YouTubeLive(commands.Cog):
         # A bare link gets Discord's built-in YouTube player embed.
         text = f"<@&{self.upload_role_id}> 🎬 **New video!** {result['title']}\n{result['url']}"
         try:
-            channel = self.bot.get_channel(self.upload_channel_id) or await self.bot.fetch_channel(self.upload_channel_id)
+            channel = await self.channel(self.upload_channel_id)
             await channel.send(text, allowed_mentions=discord.AllowedMentions(
                 everyone=False, users=False, roles=[discord.Object(self.upload_role_id)]))
             return True
@@ -195,6 +211,11 @@ class YouTubeLive(commands.Cog):
         result = await self.video_status(video_id)
         if result is None:
             return  # API hiccup: try again next cycle
+        target = {"live": self.notify_channel_id, "upload": self.upload_channel_id}.get(result["status"])
+        if target and await self.already_posted(target, video_id):
+            await self._mark_seen(video_id)
+            log.info("[YouTube] %s was already announced; not posting it again", video_id)
+            return
         if result["status"] == "live":
             if await self.notify(result):
                 await self._mark_seen(video_id)
